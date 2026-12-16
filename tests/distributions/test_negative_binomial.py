@@ -1,5 +1,6 @@
 import pytest
 import torch
+import torch.nn.functional as F
 
 from scvi.distributions import (
     NegativeBinomial,
@@ -10,6 +11,7 @@ from scvi.distributions import _negative_binomial as nb_module
 from scvi.distributions import _utils as dist_utils
 from scvi.distributions._negative_binomial import (
     _gamma,
+    log_mixture_nb,
     log_nb_positive,
     log_zinb_positive,
 )
@@ -228,3 +230,268 @@ def test_log_prob_matches_with_and_without_the_lgamma_contiguous_detour(monkeypa
     lp_without_detour = dist.log_prob(x)
 
     assert torch.equal(lp_with_detour, lp_without_detour)
+
+
+_NB_LOG_PROBS = {
+    "nb": log_nb_positive,
+    "zinb": lambda x, mu, theta: log_zinb_positive(x, mu, theta, torch.zeros_like(mu)),
+    "mixture": lambda x, mu, theta: log_mixture_nb(
+        x, mu, 2.0 * mu, theta, None, torch.zeros_like(mu)
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_NB_LOG_PROBS))
+def test_float32_mu_gradient_survives_large_counts_over_theta(name):
+    """Regression for #4086: d log_prob / d mu used to lose 6-100% in float32 when x/theta >= 1e5."""
+    log_prob = _NB_LOG_PROBS[name]
+    counts = torch.tensor([1e2, 1e4, 1e5, 1e6, 5e6], dtype=torch.float64)
+    grads = {}
+    for dtype in (torch.float32, torch.float64):
+        for theta_value in (0.1, 1.0, 10.0):
+            # mu is off the mode (mu == x), where the gradient would be ~0
+            mu = (1.1 * counts).to(dtype).requires_grad_(True)
+            theta = torch.full_like(mu, theta_value)
+            (grad,) = torch.autograd.grad(log_prob(counts.to(dtype), mu, theta).sum(), mu)
+            assert torch.isfinite(grad).all()
+            grads[dtype, theta_value] = grad.double()
+
+    for theta_value in (0.1, 1.0, 10.0):
+        ref = grads[torch.float64, theta_value]
+        rel_err = (grads[torch.float32, theta_value] - ref).abs() / ref.abs()
+        assert rel_err.max() < 1e-2, (theta_value, rel_err)
+
+
+def test_log_nb_positive_matches_closed_form_in_float64():
+    """The logsigmoid rate terms must not change the value of the log-likelihood."""
+    x = torch.tensor([0.0, 1.0, 7.0, 150.0, 1e4], dtype=torch.float64)
+    mu = torch.tensor([0.5, 3.0, 7.0, 90.0, 2e4], dtype=torch.float64)
+    theta = torch.tensor([0.1, 1.0, 10.0, 2.5, 0.3], dtype=torch.float64)
+    expected = (
+        theta * (torch.log(theta) - torch.log(theta + mu))
+        + x * (torch.log(mu) - torch.log(theta + mu))
+        + torch.lgamma(x + theta)
+        - torch.lgamma(theta)
+        - torch.lgamma(x + 1)
+    )
+    torch.testing.assert_close(log_nb_positive(x, mu, theta), expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(("theta_value", "mu_value"), [(1e-10, 1.0), (1.0, 1e-10)])
+def test_log_nb_positive_matches_eps_stabilised_formula_below_eps(theta_value, mu_value):
+    """eps on one rate's numerator must not leak into the other when theta or mu is below eps."""
+    eps = 1e-8
+    x = torch.tensor([0.0, 3.0, 1e6], dtype=torch.float64)
+    mu = torch.full_like(x, mu_value, requires_grad=True)
+    theta = torch.full_like(x, theta_value)
+    log_theta_mu_eps = torch.log(theta + mu + eps)
+    expected = (
+        theta * (torch.log(theta + eps) - log_theta_mu_eps)
+        + x * (torch.log(mu + eps) - log_theta_mu_eps)
+        + torch.lgamma(x + theta)
+        - torch.lgamma(theta)
+        - torch.lgamma(x + 1)
+    )
+    actual = log_nb_positive(x, mu, theta, eps=eps)
+    torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9)
+    (grad_actual,) = torch.autograd.grad(actual.sum(), mu)
+    (grad_expected,) = torch.autograd.grad(expected.sum(), mu)
+    torch.testing.assert_close(grad_actual, grad_expected, rtol=1e-6, atol=1e-12)
+
+
+def _reference_log_zinb(x, mu, theta, pi, eps=1e-8):
+    """``log_zinb_positive`` as it was written with float masks and a per-cell ``theta``."""
+    softplus_pi = F.softplus(-pi)
+    log_theta_rate = -torch.log1p(mu / (theta + eps))
+    log_mu_rate = -torch.log1p(theta / (mu + eps))
+    pi_theta_log = -pi + theta * log_theta_rate
+    case_zero = F.softplus(pi_theta_log) - softplus_pi
+    mul_case_zero = torch.mul((x < eps).type(torch.float32), case_zero)
+    case_non_zero = (
+        -softplus_pi
+        + pi_theta_log
+        + x * log_mu_rate
+        + torch.lgamma(x + theta)
+        - torch.lgamma(theta)
+        - torch.lgamma(x + 1)
+    )
+    mul_case_non_zero = torch.mul((x > eps).type(torch.float32), case_non_zero)
+    return mul_case_zero + mul_case_non_zero
+
+
+def _reference_log_nb(x, mu, theta, eps=1e-8):
+    log_theta_rate = -torch.log1p(mu / (theta + eps))
+    log_mu_rate = -torch.log1p(theta / (mu + eps))
+    return (
+        theta * log_theta_rate
+        + x * log_mu_rate
+        + torch.lgamma(x + theta)
+        - torch.lgamma(theta)
+        - torch.lgamma(x + 1)
+    )
+
+
+def _count_minibatch(shape, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    n_genes = shape[-1]
+    x = torch.poisson(3.0 * torch.rand(shape, generator=generator))
+    x = x * (torch.rand(shape, generator=generator) < 0.4)  # mostly zeros, like counts
+    mu = torch.rand(shape, generator=generator) * 20 + 1e-3
+    theta_gene = torch.rand(n_genes, generator=generator) * 5 + 0.05
+    pi = torch.randn(shape, generator=generator)
+    return x, mu, theta_gene, pi
+
+
+@pytest.mark.parametrize("shape", [(7, 11), (3, 7, 11)])
+def test_log_likelihoods_match_the_masked_per_cell_formulas_exactly(shape):
+    """The select and the un-expanded ``theta`` are optimisations, not a change of values."""
+    x, mu, theta_gene, pi = _count_minibatch(shape)
+    assert (x == 0).any()
+    assert (x > 0).any()
+    theta_full = theta_gene.expand(shape).contiguous()  # what the old code effectively saw
+
+    zinb = ZeroInflatedNegativeBinomial(mu=mu, theta=theta_gene, zi_logits=pi)
+    assert zinb.theta.shape == shape
+    assert zinb.mu.shape == shape
+    torch.testing.assert_close(
+        zinb.log_prob(x), _reference_log_zinb(x, mu, theta_full, pi), rtol=0, atol=0
+    )
+    nb = NegativeBinomial(mu=mu, theta=theta_gene)
+    assert nb.theta.shape == shape
+    torch.testing.assert_close(
+        nb.log_prob(x), _reference_log_nb(x, mu, theta_full), rtol=0, atol=0
+    )
+    # functional entry points, with a 1-D, an expanded and a materialised theta
+    for theta in (theta_gene, theta_gene.expand(shape), theta_full):
+        torch.testing.assert_close(
+            log_zinb_positive(x, mu, theta, pi),
+            _reference_log_zinb(x, mu, theta_full, pi),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            log_nb_positive(x, mu, theta), _reference_log_nb(x, mu, theta_full), rtol=0, atol=0
+        )
+        assert log_nb_positive(x, mu, theta).shape == shape
+
+    # mixture with a shared theta: both components reduce to the NB when the means agree
+    mixture = NegativeBinomialMixture(
+        mu1=mu, mu2=mu, theta1=theta_gene, mixture_logits=torch.zeros(shape)
+    )
+    assert mixture.theta1.shape == shape
+    torch.testing.assert_close(
+        mixture.log_prob(x), _reference_log_nb(x, mu, theta_full), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_log_likelihood_gradients_match_the_per_cell_theta_formulas():
+    shape = (9, 6)
+    x, mu0, theta0, pi0 = _count_minibatch(shape, seed=1)
+
+    def grads(fn, expand_theta):
+        mu = mu0.double().requires_grad_()
+        theta = theta0.double().requires_grad_()
+        pi = pi0.double().requires_grad_()
+        theta_in = theta.expand(shape).contiguous() if expand_theta else theta.expand(shape)
+        fn(x.double(), mu, theta_in, pi).sum().backward()
+        return mu.grad, theta.grad, pi.grad
+
+    for new, old in zip(
+        grads(log_zinb_positive, expand_theta=False),
+        grads(_reference_log_zinb, expand_theta=True),
+        strict=True,
+    ):
+        torch.testing.assert_close(new, old, rtol=1e-10, atol=1e-10)
+
+    def nb_new(x, mu, theta, pi):
+        return log_nb_positive(x, mu, theta) + 0 * pi
+
+    def nb_old(x, mu, theta, pi):
+        return _reference_log_nb(x, mu, theta) + 0 * pi
+
+    for new, old in zip(
+        grads(nb_new, expand_theta=False), grads(nb_old, expand_theta=True), strict=True
+    ):
+        torch.testing.assert_close(new, old, rtol=1e-10, atol=1e-10)
+
+
+def test_collapse_expanded_only_drops_broadcast_dimensions():
+    from scvi.distributions._negative_binomial import _collapse_expanded
+
+    theta = torch.rand(5)
+    full = torch.rand(4, 5)
+    assert _collapse_expanded(theta.expand(4, 5), full).shape == (1, 5)
+    assert _collapse_expanded(theta.expand(3, 4, 5), torch.rand(3, 4, 5)).shape == (1, 1, 5)
+    # a genuinely per-cell tensor, a 0-d tensor and a size-1 dimension are left alone
+    assert _collapse_expanded(full, full) is full
+    scalar = torch.tensor(2.0)
+    assert _collapse_expanded(scalar, full) is scalar
+    assert _collapse_expanded(theta.view(1, 5), full).shape == (1, 5)
+    # never collapse when nothing else would broadcast the result back to full size
+    assert _collapse_expanded(theta.expand(4, 5), theta).shape == (4, 5)
+    assert log_nb_positive(theta, theta, theta.expand(4, 5)).shape == (4, 5)
+
+
+@pytest.mark.parametrize("validate_args", [False, True])
+def test_zinb_and_mixture_validate_the_sample_only_when_asked(validate_args, monkeypatch):
+    """Validation costs a pass over the minibatch and a device sync, so it is opt-in."""
+    shape = (4, 3)
+    mu = torch.rand(shape) + 1
+    theta = torch.rand(shape) + 1
+    logits = torch.randn(shape)
+    x = torch.ones(shape)
+    dists = [
+        ZeroInflatedNegativeBinomial(
+            mu=mu, theta=theta, zi_logits=logits, validate_args=validate_args
+        ),
+        NegativeBinomialMixture(
+            mu1=mu, mu2=mu + 1, theta1=theta, mixture_logits=logits, validate_args=validate_args
+        ),
+        NegativeBinomial(mu=mu, theta=theta, validate_args=validate_args),
+    ]
+    calls = []
+    original = torch.distributions.Distribution._validate_sample
+
+    def spy(self, value):
+        calls.append(type(self).__name__)
+        return original(self, value)
+
+    monkeypatch.setattr(torch.distributions.Distribution, "_validate_sample", spy)
+    for dist in dists:
+        dist.log_prob(x)
+    assert len(calls) == (len(dists) if validate_args else 0)
+
+    import warnings as _warnings
+
+    for dist in dists:
+        if validate_args:
+            with pytest.warns(UserWarning, match="within the support"):
+                dist.log_prob(-x)
+        else:
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("error")
+                dist.log_prob(-x)
+
+
+@pytest.mark.parametrize("fn", ["zinb", "nb", "mixture"])
+def test_log_fn_has_no_effect_and_warns(fn):
+    import warnings
+
+    from scvi.distributions._negative_binomial import log_zinb_positive
+
+    torch.manual_seed(0)
+    x = torch.randint(0, 10, (4, 3)).float()
+    mu = torch.rand(4, 3) + 0.5
+    theta = torch.rand(4, 3) + 0.5
+    pi = torch.randn(4, 3)
+    calls = {
+        "zinb": lambda **kw: log_zinb_positive(x, mu, theta, pi, **kw),
+        "nb": lambda **kw: log_nb_positive(x, mu, theta, **kw),
+        "mixture": lambda **kw: log_mixture_nb(x, mu, mu + 1, theta, theta, pi, **kw),
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        expected = calls[fn]()
+    with pytest.warns(FutureWarning, match="`log_fn` has no effect"):
+        result = calls[fn](log_fn=torch.log2)
+    torch.testing.assert_close(result, expected)
