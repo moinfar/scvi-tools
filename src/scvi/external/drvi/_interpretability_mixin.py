@@ -305,7 +305,8 @@ class InterpretabilityMixin:
     ) -> None:
         """Annotate ``embed.var`` with per-dimension reconstruction effect, ordering and stats.
 
-        Deprecated: use :meth:`set_latent_dimension_and_cell_stats` instead.
+        .. deprecated:: 1.6.0
+            Use :meth:`set_latent_dimension_and_cell_stats` instead.
 
         Delegates to :meth:`set_latent_dimension_and_cell_stats`, which computes the latent
         dimension statistics (``embed.var``) together with the per-cell statistics (``embed.obs``)

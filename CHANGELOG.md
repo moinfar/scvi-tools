@@ -19,6 +19,10 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
 
 - Add `transform_batch` to {meth}`scvi.external.METHYLVI.get_normalized_methylation` {pr}`4138`.
 
+- Add {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats`, which annotates `embed.var`
+  with the latent dimension statistics and, in the same pass over the data, stores each cell's
+  total decoder output in `embed.obs["drvi_decoder_log_total"]` {pr}`4158`.
+
 #### Changed
 
 - Faster training with lower memory use, with the same training history up to float32 rounding:
@@ -48,6 +52,22 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
 - Faster, lower-memory {class}`scvi.external.MRVI` (distances, differential expression and
   abundance, outlier detection), {class}`scvi.external.VELOVI`, {class}`scvi.external.VIVS`,
   {class}`scvi.external.ContrastiveVI` and `scvi.external.cytovi.scale` {pr}`4138`.
+
+- The out-of-distribution (`OOD`) interpretability scores of {class}`scvi.external.DRVI` change:
+  the `add_to_counts` pseudo-count is now relative to a typical (median) cell, and models with
+  `split_aggregation="mean"` use a log-fold change that matches mean aggregation. Run
+  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats` on `embed` before computing them
+  {pr}`4158`.
+
+#### Deprecated
+
+- {meth}`scvi.external.DRVI.set_latent_dimension_stats` is deprecated in favour of
+  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats`, to which it delegates
+  {pr}`4158`.
+
+#### Removed
+
+- `scvi.external.DRVI.get_reconstruction_effect_of_each_split` {pr}`4158`.
 
 ## Version 1.5
 
