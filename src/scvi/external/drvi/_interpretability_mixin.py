@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 import scvi
 from scvi import REGISTRY_KEYS
-from scvi.external.drvi._constants import DRVI_MODULE_KEYS
+from scvi.external.drvi._constants import DRVI_EMBED_KEYS, DRVI_MODULE_KEYS
 from scvi.module._constants import MODULE_KEYS
 
 if TYPE_CHECKING:
@@ -25,8 +25,6 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 logger = logging.getLogger(__name__)
-
-DECODER_LOG_TOTAL_KEY = "drvi_decoder_log_total"
 
 
 def _flatten_to_1d(arr: np.ndarray | sparse.csr_matrix) -> np.ndarray:
@@ -215,65 +213,6 @@ class InterpretabilityMixin:
             yield effect_tensor, latent
 
     @torch.inference_mode()
-    def get_reconstruction_effect_of_each_split(
-        self,
-        adata: AnnData | None = None,
-        dataloader: Iterator[dict[str, Tensor | None]] | None = None,
-        add_to_counts: float = 1.0,
-        aggregate_over_cells: bool = True,
-        deterministic: bool = True,
-        directional: bool = False,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Effect of each split on reconstruction (summed over genes).
-
-        The effect that :meth:`set_latent_dimension_and_cell_stats` ranks the latent factors by,
-        with per-cell and directional variants.
-
-        Parameters
-        ----------
-        adata
-            AnnData to run on. Defaults to the model's registered AnnData.
-        dataloader
-            Custom minibatch iterator used instead of building one from ``adata``. Exactly one of
-            ``adata`` / ``dataloader`` may be given.
-        add_to_counts
-            Pseudo-count forwarded to the effect computation.
-        aggregate_over_cells
-            If ``True`` (default), sum the effect over all cells; otherwise return per-cell values.
-        deterministic
-            If ``True`` (default), use the posterior mean for the bottleneck (no sampling).
-        directional
-            If ``True``, split into the factor's positive and negative directions.
-        kwargs
-            Forwarded to :meth:`iterate_on_effect_of_splits_within_distribution`.
-
-        Returns
-        -------
-        ``(n_splits,)`` (or ``(2, n_splits)`` if directional) when aggregating over cells, else
-        ``(n_cells, n_splits)`` (or ``(n_cells, 2, n_splits)``).
-        """
-        store = None if aggregate_over_cells else []
-        for effect_tensor, _latent in self.iterate_on_effect_of_splits_within_distribution(
-            adata=adata,
-            dataloader=dataloader,
-            add_to_counts=add_to_counts,
-            deterministic=deterministic,
-            directional=directional,
-            **kwargs,
-        ):
-            effect_share = effect_tensor.sum(dim=-1).detach().cpu()
-            if aggregate_over_cells:
-                effect_share = effect_share.sum(dim=0).to_dense()
-                store = effect_share if store is None else store + effect_share
-            else:
-                store.append(effect_share)
-
-        if aggregate_over_cells:
-            return store.numpy(force=True)
-        return torch.cat(store, dim=0).numpy(force=True)
-
-    @torch.inference_mode()
     def set_latent_dimension_and_cell_stats(
         self,
         embed: AnnData,
@@ -328,7 +267,9 @@ class InterpretabilityMixin:
             recon_per_split = recon_per_split + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
             decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
 
-        embed.obs[DECODER_LOG_TOTAL_KEY] = torch.cat(decoder_log_total).numpy(force=True)
+        embed.obs[DRVI_EMBED_KEYS.DECODER_LOG_TOTAL_KEY] = torch.cat(decoder_log_total).numpy(
+            force=True
+        )
 
         # reconstruction effect is computed per split; when a split groups several latent dims
         # (n_split_latent < n_latent) broadcast each split's effect to the dims it contains.
@@ -558,13 +499,14 @@ class InterpretabilityMixin:
             raise ValueError(f"n_steps must be even, got {n_steps}.")
         dim_mins = np.minimum(embed.var["min"].values, 0.0)
         dim_maxs = np.maximum(embed.var["max"].values, 0.0)
-        if DECODER_LOG_TOTAL_KEY not in embed.obs:
+        decoder_log_total_key = DRVI_EMBED_KEYS.DECODER_LOG_TOTAL_KEY
+        if decoder_log_total_key not in embed.obs:
             raise ValueError(
-                f"`embed.obs` has no `{DECODER_LOG_TOTAL_KEY}`; "
+                f"`embed.obs` has no `{decoder_log_total_key}`; "
                 "run `set_latent_dimension_and_cell_stats` first."
             )
         # add_to_counts pseudo-count per 1e6 counts of a typical cell, for numerical stability.
-        log_add_to_counts = np.median(embed.obs[DECODER_LOG_TOTAL_KEY]) + np.log(
+        log_add_to_counts = np.median(embed.obs[decoder_log_total_key]) + np.log(
             add_to_counts / 1e6
         )
 
