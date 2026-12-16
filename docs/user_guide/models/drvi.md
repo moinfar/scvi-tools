@@ -66,7 +66,7 @@ Because the decoder is additive over splits, the contribution of each split to t
 expression of every gene can be measured directly. DRVI exposes per-split parameters in an
 inspection mode and provides methods to quantify these contributions both in-distribution (over the
 observed cells) and out-of-distribution (by traversing each latent dimension), and to extract the
-top genes per latent dimension. See {meth}`~scvi.external.DRVI.set_latent_dimension_stats`,
+top genes per latent dimension. See {meth}`~scvi.external.DRVI.set_latent_dimension_and_cell_stats`,
 {meth}`~scvi.external.DRVI.calculate_interpretability_scores` and
 {meth}`~scvi.external.DRVI.get_interpretability_scores`.
 

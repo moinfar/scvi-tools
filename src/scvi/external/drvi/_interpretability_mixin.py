@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import logging
+import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DECODER_LOG_TOTAL_KEY = "drvi_decoder_log_total"
+
 
 def _flatten_to_1d(arr: np.ndarray | sparse.csr_matrix) -> np.ndarray:
     """Flatten a dense or sparse array to a 1D dense array."""
@@ -43,12 +46,33 @@ def _sparse_std(x: sparse.csr_matrix, axis: int = 0, ddof: int = 0) -> np.ndarra
     return np.sqrt(np.maximum(var, 0))
 
 
+def get_decoder_log_total(unaggregated_params: Tensor, split_aggregation: str) -> Tensor:
+    """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
+
+    Parameters
+    ----------
+    unaggregated_params
+        Per-split decoder parameters, shape ``(n_cells, n_splits, n_genes)``, as exposed by
+        :class:`~scvi.external.drvi.DecoderDRVI` in ``inspect_mode``.
+    split_aggregation
+        How the decoder aggregates the splits: ``"logsumexp"`` or ``"mean"``.
+    """
+    if split_aggregation == "logsumexp":
+        return torch.logsumexp(unaggregated_params, dim=[-2, -1])
+    elif split_aggregation == "mean":
+        return torch.logsumexp(unaggregated_params.mean(dim=-2), dim=-1)
+    else:
+        raise NotImplementedError(
+            "Only 'logsumexp' and 'mean' aggregations are supported for interpretability."
+        )
+
+
 def get_direct_effect_of_latent_splits(
     unaggregated_params: Tensor,
     split_aggregation: str,
     add_to_counts: float,
-) -> tuple[Tensor, Tensor]:
-    """Per-split, per-gene effect and per-cell total effect from a decoder's split params.
+) -> Tensor:
+    """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from a decoder's split params.
 
     Parameters
     ----------
@@ -59,18 +83,11 @@ def get_direct_effect_of_latent_splits(
         How the decoder aggregates the splits: ``"logsumexp"`` or ``"mean"``.
     add_to_counts
         Pseudo-count added before taking the effect ratio (``"logsumexp"`` only).
-
-    Returns
-    -------
-    effect
-        Per-split, per-gene effect, ``(n_cells, n_splits, n_genes)``.
-    decoder_log_total
-        Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
     """
     if split_aggregation == "logsumexp":
         # softmax(x) == softmax(x + c); the library / -log(K) constants cancel, but the
         # add_to_counts offset depends on the total decoder effect (a 1e6-count cell).
-        decoder_log_total = torch.logsumexp(unaggregated_params, dim=[-2, -1])
+        decoder_log_total = get_decoder_log_total(unaggregated_params, split_aggregation)
         log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
         log_mean_params = torch.cat(
             [
@@ -79,15 +96,13 @@ def get_direct_effect_of_latent_splits(
             ],
             dim=-2,
         )  # n_samples x (n_splits + 1) x n_genes
-        effect = -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
+        return -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
     elif split_aggregation == "mean":
-        decoder_log_total = torch.logsumexp(unaggregated_params.mean(dim=-2), dim=-1)
-        effect = torch.abs(unaggregated_params)
+        return torch.abs(unaggregated_params)
     else:
         raise NotImplementedError(
             "Only 'logsumexp' and 'mean' aggregations are supported for interpretability."
         )
-    return effect, decoder_log_total
 
 
 class InterpretabilityMixin:
@@ -115,12 +130,19 @@ class InterpretabilityMixin:
 
     def _get_direct_effect_of_latent_splits(
         self, generative_outputs: dict, add_to_counts: float
-    ) -> tuple[Tensor, Tensor]:
-        """Per-split, per-gene effect and per-cell total effect from the decoder params."""
+    ) -> Tensor:
+        """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from the decoder params."""
         return get_direct_effect_of_latent_splits(
             generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY],
             self.module.split_aggregation,
             add_to_counts,
+        )
+
+    def _get_decoder_log_total(self, generative_outputs: dict) -> Tensor:
+        """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
+        return get_decoder_log_total(
+            generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY],
+            self.module.split_aggregation,
         )
 
     @torch.inference_mode()
@@ -133,7 +155,7 @@ class InterpretabilityMixin:
         directional: bool = True,
         **kwargs: Any,
     ):
-        """Yield ``(effect_tensor, latent, decoder_log_total)`` per minibatch.
+        """Yield ``(effect_tensor, latent)`` per minibatch: each split's effect on every gene.
 
         Low-level building block behind the in-distribution scores: it runs the autoencoder over
         the data and converts the per-split decoder parameters into a per-gene effect. The effect
@@ -164,8 +186,6 @@ class InterpretabilityMixin:
             ``(n_cells, 2, n_splits, n_genes)`` when ``directional``).
         latent
             Posterior-mean latent for the minibatch, ``(n_cells, n_latent)``.
-        decoder_log_total
-            Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
         """
         if directional and self.module.n_latent != self.module.n_split_latent:
             raise NotImplementedError(
@@ -180,7 +200,7 @@ class InterpretabilityMixin:
         ):
             # posterior mean, n_cells x n_latent
             latent = inference_outputs[MODULE_KEYS.QZ_KEY].loc
-            effect_tensor, decoder_log_total = self._get_direct_effect_of_latent_splits(
+            effect_tensor = self._get_direct_effect_of_latent_splits(
                 generative_outputs, add_to_counts
             )
 
@@ -192,7 +212,7 @@ class InterpretabilityMixin:
                     dim=1,
                 )  # n_samples x 2 x n_splits x n_genes
 
-            yield effect_tensor, latent, decoder_log_total
+            yield effect_tensor, latent
 
     @torch.inference_mode()
     def get_reconstruction_effect_of_each_split(
@@ -204,11 +224,11 @@ class InterpretabilityMixin:
         deterministic: bool = True,
         directional: bool = False,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> np.ndarray:
         """Effect of each split on reconstruction (summed over genes).
 
-        Used by :meth:`set_latent_dimension_stats` to rank latent factors by how much they drive
-        the reconstruction.
+        The effect that :meth:`set_latent_dimension_and_cell_stats` ranks the latent factors by,
+        with per-cell and directional variants.
 
         Parameters
         ----------
@@ -230,15 +250,11 @@ class InterpretabilityMixin:
 
         Returns
         -------
-        effect
-            ``(n_splits,)`` (or ``(2, n_splits)`` if directional) when aggregating over cells, else
-            ``(n_cells, n_splits)`` (or ``(n_cells, 2, n_splits)``).
-        decoder_log_total
-            Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
+        ``(n_splits,)`` (or ``(2, n_splits)`` if directional) when aggregating over cells, else
+        ``(n_cells, n_splits)`` (or ``(n_cells, 2, n_splits)``).
         """
         store = None if aggregate_over_cells else []
-        totals = []
-        for effect_tensor, _latent, total in self.iterate_on_effect_of_splits_within_distribution(
+        for effect_tensor, _latent in self.iterate_on_effect_of_splits_within_distribution(
             adata=adata,
             dataloader=dataloader,
             add_to_counts=add_to_counts,
@@ -246,7 +262,6 @@ class InterpretabilityMixin:
             directional=directional,
             **kwargs,
         ):
-            totals.append(total.cpu())
             effect_share = effect_tensor.sum(dim=-1).detach().cpu()
             if aggregate_over_cells:
                 effect_share = effect_share.sum(dim=0).to_dense()
@@ -254,23 +269,25 @@ class InterpretabilityMixin:
             else:
                 store.append(effect_share)
 
-        effect = store if aggregate_over_cells else torch.cat(store, dim=0)
-        return effect.numpy(force=True), torch.cat(totals).numpy(force=True)
+        if aggregate_over_cells:
+            return store.numpy(force=True)
+        return torch.cat(store, dim=0).numpy(force=True)
 
     @torch.inference_mode()
-    def set_latent_dimension_stats(
+    def set_latent_dimension_and_cell_stats(
         self,
         embed: AnnData,
         adata: AnnData | None = None,
         dataloader: Iterator[dict[str, Tensor | None]] | None = None,
         vanished_threshold: float = 0.5,
     ) -> None:
-        """Annotate ``embed.var`` with per-dimension reconstruction effect, ordering and stats.
+        """Annotate ``embed`` with latent dimension stats (``var``) and cell stats (``obs``).
 
-        Typically the first interpretability step: it ranks the latent factors and records the
-        per-dimension activation stats. When a split groups several latent dimensions
-        (``n_split_latent < n_latent``), each split's reconstruction effect is broadcast to the
-        latent dimensions it contains.
+        Typically the first interpretability step: in one pass over the data it ranks the latent
+        factors, records the per-dimension activation stats, and records each cell's total decoder
+        output, which :meth:`get_effect_of_splits_out_of_distribution` needs. When a split groups
+        several latent dimensions (``n_split_latent < n_latent``), each split's reconstruction
+        effect is broadcast to the latent dimensions it contains.
 
         Parameters
         ----------
@@ -278,11 +295,11 @@ class InterpretabilityMixin:
             AnnData of the latent space (one ``var`` per latent factor, ``X`` holding the latent
             values). Annotated in place.
         adata
-            AnnData to compute the reconstruction effect on. Defaults to the model's registered
+            AnnData to run on, with the same cells as ``embed``. Defaults to the model's registered
             AnnData.
         dataloader
-            Custom minibatch iterator used instead of building one from ``adata``. Exactly one of
-            ``adata`` / ``dataloader`` may be given.
+            Custom minibatch iterator used instead of building one from ``adata``, yielding the
+            same cells as ``embed``. Exactly one of ``adata`` / ``dataloader`` may be given.
         vanished_threshold
             A dimension (or direction) is flagged as "vanished" (inactive) when its maximum
             absolute latent value stays below this threshold.
@@ -291,21 +308,31 @@ class InterpretabilityMixin:
         -----
         Adds the columns ``reconstruction_effect``, ``order``, ``max_value``, ``mean``, ``min``,
         ``max``, ``std``, ``std_abs``, ``title`` and ``vanished`` (+ per-direction vanished flags)
-        to ``embed.var``, and ``_decoder_log_total`` (each cell's total decoder output before the
-        softmax, in log space) to ``embed.obs``.
+        to ``embed.var``, and ``drvi_decoder_log_total`` (each cell's total decoder output before
+        the softmax, in log space) to ``embed.obs``.
         """
         n_latent = self.module.n_latent
         n_split = self.module.n_split_latent
         if "original_dim_id" not in embed.var:
             embed.var["original_dim_id"] = np.arange(embed.var.shape[0])
 
+        recon_per_split = 0.0
+        decoder_log_total = []
+        for _inference_outputs, generative_outputs in self.iterate_on_ae_output(
+            adata=adata, dataloader=dataloader, deterministic=True
+        ):
+            # n_cells x n_splits x n_genes
+            effect_tensor = self._get_direct_effect_of_latent_splits(
+                generative_outputs, add_to_counts=1.0
+            )
+            recon_per_split = recon_per_split + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
+            decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
+
+        embed.obs[DECODER_LOG_TOTAL_KEY] = torch.cat(decoder_log_total).numpy(force=True)
+
         # reconstruction effect is computed per split; when a split groups several latent dims
         # (n_split_latent < n_latent) broadcast each split's effect to the dims it contains.
-        recon_per_split, decoder_log_total = self.get_reconstruction_effect_of_each_split(
-            adata=adata, dataloader=dataloader
-        )
-        embed.obs["_decoder_log_total"] = decoder_log_total
-        recon_per_dim = np.repeat(recon_per_split, n_latent // n_split)
+        recon_per_dim = np.repeat(recon_per_split.numpy(force=True), n_latent // n_split)
         embed.var["reconstruction_effect"] = 0.0
         embed.var.loc[embed.var.sort_values("original_dim_id").index, "reconstruction_effect"] = (
             recon_per_dim
@@ -327,6 +354,31 @@ class InterpretabilityMixin:
         embed.var["vanished"] = embed.var["max_value"] < vanished_threshold
         embed.var["vanished_positive_direction"] = embed.var["max"] < vanished_threshold
         embed.var["vanished_negative_direction"] = embed.var["min"] > -vanished_threshold
+
+    def set_latent_dimension_stats(
+        self,
+        embed: AnnData,
+        adata: AnnData | None = None,
+        dataloader: Iterator[dict[str, Tensor | None]] | None = None,
+        vanished_threshold: float = 0.5,
+    ) -> None:
+        """Annotate ``embed.var`` with per-dimension reconstruction effect, ordering and stats.
+
+        Deprecated: use :meth:`set_latent_dimension_and_cell_stats` instead.
+
+        Delegates to :meth:`set_latent_dimension_and_cell_stats`, which computes the latent
+        dimension statistics (``embed.var``) together with the per-cell statistics (``embed.obs``)
+        in one pass over the data. See there for the parameters and the columns that are set.
+        """
+        warnings.warn(
+            "`set_latent_dimension_stats` is deprecated; use "
+            "`set_latent_dimension_and_cell_stats` instead.",
+            DeprecationWarning,
+            stacklevel=scvi.settings.warnings_stacklevel,
+        )
+        self.set_latent_dimension_and_cell_stats(
+            embed, adata=adata, dataloader=dataloader, vanished_threshold=vanished_threshold
+        )
 
     @torch.inference_mode()
     def get_effect_of_splits_within_distribution(
@@ -381,7 +433,7 @@ class InterpretabilityMixin:
             aggregations = [aggregations]
 
         store = {}
-        for i, (effect_tensor, latent, _total) in enumerate(
+        for i, (effect_tensor, latent) in enumerate(
             self.iterate_on_effect_of_splits_within_distribution(
                 adata=adata,
                 dataloader=dataloader,
@@ -463,9 +515,9 @@ class InterpretabilityMixin:
         subnetwork ``f_i``, and the per-gene effects are aggregated over factors (``logsumexp`` or
         ``mean``). The effect of perturbing ``Z_i`` on a gene therefore depends only on ``f_i``,
         which is probed by traversing the dimension over discrete steps between its observed
-        ``min`` and ``max`` (from :meth:`set_latent_dimension_stats`), averaged over randomly
-        sampled batch/covariate combinations. ``f_i``'s nonlinearity is summarized by its maximum
-        contributions over the traversal.
+        ``min`` and ``max`` (from :meth:`set_latent_dimension_and_cell_stats`), averaged over
+        randomly sampled batch/covariate combinations. ``f_i``'s nonlinearity is summarized by its
+        maximum contributions over the traversal.
 
         For each factor and gene, three log-fold-change (LFC) effect scores are returned, each
         ``(n_splits, n_genes)`` (or ``(2, n_splits, n_genes)`` when ``directional``, splitting the
@@ -485,12 +537,13 @@ class InterpretabilityMixin:
         ``max_possible`` and ``min_possible`` coincide and ``combined`` is the squared LFC.
 
         ``add_to_counts`` is a pseudo-count, per ``1e6`` counts of a typical cell (the median of
-        ``embed.obs["_decoder_log_total"]``), folded into LFC calculations for numerical
+        ``embed.obs["drvi_decoder_log_total"]``), folded into LFC calculations for numerical
         stability. See the DRVI paper :cite:p:`Moinfar2024` (Supplementary Note "Interpretation of
         Latent Factors via Additive Decoder Architecture") for the full derivation.
 
         This function requires ``embed.var`` to contain ``min`` and ``max`` and ``embed.obs`` to
-        contain ``_decoder_log_total``, as set by :meth:`set_latent_dimension_stats`.
+        contain ``drvi_decoder_log_total``, as set by
+        :meth:`set_latent_dimension_and_cell_stats`.
 
         The batch/covariate combinations are sampled randomly. Pass ``seed`` for a reproducible
         sample; ``None`` (default) leaves the RNG untouched, so it still honors a previously set
@@ -505,12 +558,13 @@ class InterpretabilityMixin:
             raise ValueError(f"n_steps must be even, got {n_steps}.")
         dim_mins = np.minimum(embed.var["min"].values, 0.0)
         dim_maxs = np.maximum(embed.var["max"].values, 0.0)
-        if "_decoder_log_total" not in embed.obs:
+        if DECODER_LOG_TOTAL_KEY not in embed.obs:
             raise ValueError(
-                "`embed.obs` has no `_decoder_log_total`; run `set_latent_dimension_stats`."
+                f"`embed.obs` has no `{DECODER_LOG_TOTAL_KEY}`; "
+                "run `set_latent_dimension_and_cell_stats` first."
             )
         # add_to_counts pseudo-count per 1e6 counts of a typical cell, for numerical stability.
-        log_add_to_counts = np.median(embed.obs["_decoder_log_total"]) + np.log(
+        log_add_to_counts = np.median(embed.obs[DECODER_LOG_TOTAL_KEY]) + np.log(
             add_to_counts / 1e6
         )
 
@@ -622,8 +676,8 @@ class InterpretabilityMixin:
         ----------
         embed
             AnnData of the latent space (one ``var`` per latent factor), as annotated by
-            :meth:`set_latent_dimension_stats`. Scores are written to its ``varm`` when
-            ``inplace``.
+            :meth:`set_latent_dimension_and_cell_stats`. Scores are written to its ``varm``
+            when ``inplace``.
         methods
             Which analyses to run: ``"IND"`` (in-distribution, over the data via
             :meth:`get_effect_of_splits_within_distribution`), ``"OOD"`` (default; out-of-
@@ -714,14 +768,14 @@ class InterpretabilityMixin:
         """Return interpretability scores as a genes (rows) × dimensions (cols) DataFrame.
 
         Reads scores stored in ``embed.varm`` by :meth:`calculate_interpretability_scores` and the
-        per-dimension annotations from :meth:`set_latent_dimension_stats`, returning a tidy,
-        ordered and labeled table for inspection.
+        per-dimension annotations from :meth:`set_latent_dimension_and_cell_stats`, returning a
+        tidy, ordered and labeled table for inspection.
 
         Parameters
         ----------
         embed
             AnnData of the latent space with scores in ``varm`` and the
-            :meth:`set_latent_dimension_stats` annotations in ``var``.
+            :meth:`set_latent_dimension_and_cell_stats` annotations in ``var``.
         adata
             Data AnnData, used to take the gene names for the DataFrame columns.
         key
@@ -738,7 +792,7 @@ class InterpretabilityMixin:
             ``embed.var`` column used to label the dimension columns (default ``"title"``).
         hide_vanished
             If ``True`` (default), drop factors (or directions) flagged as vanished by
-            :meth:`set_latent_dimension_stats`.
+            :meth:`set_latent_dimension_and_cell_stats`.
 
         Returns
         -------
