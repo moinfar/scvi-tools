@@ -33,7 +33,7 @@ class GenerativeMixin:
         batch_size: int | None = None,
         deterministic: bool = False,
     ):
-        """Yield ``(inference_outputs, generative_outputs)`` per minibatch.
+        """Yield ``(tensors, inference_outputs, generative_outputs)`` per minibatch.
 
         Runs the full autoencoder (encoder + decoder) over ``adata`` (or a custom ``dataloader``,
         e.g. from an out-of-core datamodule) via ``module.forward(compute_loss=False)`` (no loss
@@ -53,7 +53,7 @@ class GenerativeMixin:
             if deterministic:
                 self.module.fully_deterministic = True
             for tensors in tqdm(dataloader, mininterval=5.0):
-                yield self.module.forward(tensors=tensors, compute_loss=False)
+                yield tensors, *self.module.forward(tensors=tensors, compute_loss=False)
         finally:
             self.module.fully_deterministic = prev_fully_deterministic
             self.module.inspect_mode = prev_inspect_mode
@@ -144,6 +144,7 @@ class GenerativeMixin:
                         REGISTRY_KEYS.LABELS_KEY: torch.zeros_like(batch_tensor),
                         REGISTRY_KEYS.CONT_COVS_KEY: cont_tensor,
                         REGISTRY_KEYS.CAT_COVS_KEY: cat_tensor,
+                        REGISTRY_KEYS.SIZE_FACTOR_KEY: library.exp(),
                     },
                     inference_outputs={
                         MODULE_KEYS.Z_KEY: z_tensor,

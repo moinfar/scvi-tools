@@ -23,6 +23,8 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   with the latent dimension statistics and, in the same pass over the data, stores each cell's
   total decoder output in `embed.obs["drvi_decoder_log_total"]` {pr}`4158`.
 
+- `embed.uns` now logs the interpretability parameters of {class}`scvi.external.DRVI` {pr}`4158`.
+
 #### Changed
 
 - Faster training with lower memory use, with the same training history up to float32 rounding:
@@ -57,6 +59,13 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   the `add_to_counts` pseudo-count is now relative to a typical (median) cell, and models with
   `split_aggregation="mean"` use a log-fold change that matches mean aggregation. Run
   {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats` on `embed` before computing them
+  {pr}`4158`.
+
+- The interpretability scores and latent dimension stats of {class}`scvi.external.DRVI` now accept
+  `compare_to`, and some defaults are updated {pr}`4158`.
+
+- The in-distribution (`IND`) interpretability scores and `reconstruction_effect` of
+  {class}`scvi.external.DRVI` are now compared to `z = 0`, which can change some `DR` titles
   {pr}`4158`.
 
 #### Deprecated

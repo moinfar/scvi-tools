@@ -121,6 +121,15 @@ def test_drvi_registry_init():
     assert model_from_registry.module.n_batch == model.module.n_batch
     assert model_from_registry.module.n_latent == 8
 
+    # latent dimension and cell stats only need a dataloader
+    assert model_from_registry._get_n_cats_per_cov() == model._get_n_cats_per_cov()
+    model.is_trained = model_from_registry.is_trained = True
+    model_from_registry.module.load_state_dict(model.module.state_dict())
+    embed = AnnData(model.get_latent_representation())
+    dataloader = model._make_data_loader(adata=adata)
+    model_from_registry.set_latent_dimension_and_cell_stats(embed, dataloader=dataloader)
+    assert np.isfinite(embed.obs["drvi_decoder_log_total"]).all()
+
 
 @pytest.mark.parametrize("activation_fn", ["elu", "relu"])
 def test_drvi_activation_fn(activation_fn):
@@ -285,7 +294,11 @@ def test_drvi_size_factor_key():
     model = DRVI(adata, n_latent=8)
     assert model.module.use_size_factor_key
     model.train(max_epochs=2, batch_size=adata.n_obs)
-    assert model.get_latent_representation().shape == (adata.n_obs, 8)
+    embed = AnnData(model.get_latent_representation())
+    assert embed.shape == (adata.n_obs, 8)
+    model.set_latent_dimension_and_cell_stats(embed)
+    model.calculate_interpretability_scores(embed, methods="ALL", n_steps=4)
+    assert "OOD_combined_positive" in embed.varm
 
 
 def test_drvi_module_requires_size_factor_when_configured():
@@ -541,6 +554,13 @@ def test_drvi_interpretability(split_method, split_aggregation, batch_representa
     model.calculate_interpretability_scores(embed, methods="ALL", n_steps=4, n_samples=3)
     assert "OOD_combined_positive" in embed.varm
     assert "IND_max_positive" in embed.varm
+    params = embed.uns["drvi"]["interpretability_scores"]
+    assert params.keys() == set(embed.varm.keys())
+    assert params["IND_max_positive"]["compare_to"] == "zero"
+    result = model.calculate_interpretability_scores(embed, methods=["IND_max"], inplace=False)
+    assert set(result) == {"IND_max_positive", "IND_max_negative"}
+    with pytest.raises(TypeError, match="add_to_count"):
+        model.calculate_interpretability_scores(embed, add_to_count=10.0)
 
     for key in ["OOD_combined", "IND_max"]:
         scores = model.get_interpretability_scores(embed, adata, key=key)
@@ -588,6 +608,35 @@ def test_drvi_ood_mean_aggregation(directional):
     np.testing.assert_allclose(scores["min_possible"], scores["max_possible"])
     for key in scores:
         np.testing.assert_allclose(scores[key], scores_more_counts[key])
+
+
+@pytest.mark.parametrize("cont_keys", [None, ["cont1"]])
+def test_drvi_ind_mean_aggregation(cont_keys):
+    """With mean aggregation the IND effects are the split outputs, minus those at z = 0."""
+    adata = mock_adata()
+    covariates = {"categorical_covariate_keys": ["cat1"], "continuous_covariate_keys": cont_keys}
+    DRVI.setup_anndata(adata, batch_key="batch", **covariates)
+    model = DRVI(adata, n_latent=4, split_aggregation="mean")
+    model.train(max_epochs=1, batch_size=adata.n_obs)
+
+    def decode(z):
+        [outputs] = model.iterate_on_decoded_latent_samples(
+            z,
+            batch_values=adata.obs["batch"].to_numpy(),
+            cat_values=adata.obs[["cat1"]].to_numpy(),
+            cont_values=adata.obs[cont_keys].to_numpy() if cont_keys else None,
+            batch_size=adata.n_obs,
+            map_cat_values=True,
+        )
+        return outputs["px_unaggregated_params"].cpu() / 4
+
+    z = model.get_latent_representation()
+    expected = {"removed": decode(z), "zero": decode(z) - decode(np.zeros_like(z))}
+    for compare_to in expected:
+        [(effect, _)] = model.iterate_on_effect_of_splits_within_distribution(
+            directional=False, compare_to=compare_to, batch_size=adata.n_obs
+        )
+        np.testing.assert_allclose(effect.cpu(), expected[compare_to], atol=1e-5)
 
 
 @pytest.mark.parametrize("split_aggregation", ["logsumexp", "mean"])
