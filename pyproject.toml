@@ -31,20 +31,20 @@ classifiers = [
 ]
 dependencies = [
   "anndata",
-  "docrep>=0.3.2",
+  "docrep",
   "joblib",
-  "lightning>=2",
+  "lightning>=2.4",
   "ml-collections",
   "mudata",
-  "numba>=0.60",
+  "numba>=0.63",
   "numpy",
   "pandas",
   "pyro-ppl",
   "rich",
-  "scanpy[skmisc]>=1.11",
+  "scanpy[skmisc]",
   "scikit-learn",
   "scipy",
-  "sparse>=0.14",
+  "sparse>=0.16",
   "tensorboard",
   "torch",
   "torchmetrics",
@@ -54,11 +54,10 @@ dependencies = [
 optional-dependencies.all = [ "scvi-tools[optional,tutorials]" ]
 # scvi.autotune (TODO: New autotune not supported on Windows yet)
 optional-dependencies.autotune = [
-  "hyperopt>=0.2",
+  "hyperopt>=0.3",
   "muon",
   "ray[tune]; sys_platform!='win32'",
   "scib-metrics",
-  "setuptools>=77.0.3,<82",
 ]
 optional-dependencies.cuda = [
   "cupy-cuda12x",
@@ -81,8 +80,6 @@ optional-dependencies.dataloaders = [
   "tiledbsoma-ml",
   "torchdata",
 ]
-# for diagvi
-optional-dependencies.diagvi = [ "geomloss", "torch-geometric" ]
 # for files sharing or handling
 optional-dependencies.file-sharing = [ "fcswrite", "gdown", "pooch", "readfcs" ]
 # scvi.hub dependencies
@@ -98,7 +95,7 @@ optional-dependencies.optional = [
   "leidenalg",
   "plotnine",
   "pynndescent",
-  "scvi-tools[autotune,diagvi,file-sharing,hub,interpretability,mlflow,parallel,regseq]",
+  "scvi-tools[autotune,file-sharing,hub,interpretability,mlflow,parallel,regseq]",
 ]
 # for parallelization engine
 optional-dependencies.parallel = [ "dask[array]", "zarr" ]
@@ -117,18 +114,17 @@ optional-dependencies.rapids-cuda13 = [
   "rapids-singlecell-cu13[rapids]",
 ]
 # scvi.data.add_dna_sequence
-optional-dependencies.regseq = [ "biopython>=1.81", "genomepy" ]
+optional-dependencies.regseq = [ "biopython", "genomepy" ]
 optional-dependencies.tpu = [ "torch-xla[tpu]" ]
 optional-dependencies.tutorials = [
   "biomart",
-  "cell2location",
   "jupyter",
   "matplotlib",
   "scrublet",
   "scvi-tools[dataloaders,optional]",
   "seaborn",
-  "squidpy>=1.6",
-  "umap-learn>=0.5",
+  "squidpy",
+  "umap-learn",
 ]
 # https://docs.pypi.org/project_metadata/#project-urls
 urls.Documentation = "https://docs.scvi-tools.org/"
@@ -139,7 +135,7 @@ urls.Source = "https://github.com/scverse/scvi-tools"
 dev = [
   "jupyter",
   "prek",
-  "twine>=4.0.2",
+  "twine",
 ]
 test = [
   "coverage>=7.10",
@@ -148,21 +144,20 @@ test = [
   "pytest-pretty",
 ]
 doc = [
-  "docutils>=0.8,!=0.18.*,!=0.19.*", # see https://github.com/scverse/cookiecutter-scverse/pull/205
   "ipykernel",
   "ipython",
   "pandas",
   "scverse-doc[full]>=0.4",
-  "sphinx>=9.1",
+  "sphinx",
   "sphinx-autodoc-typehints",
-  "sphinxcontrib-bibtex>=1",
+  "sphinxcontrib-bibtex",
 ]
 
 [tool.hatch]
 build.targets.wheel.packages = [ "src/scvi" ]
 envs.default.installer = "uv"
 envs.default.dependency-groups = [ "dev" ]
-envs.docs.features = [ "autotune", "diagvi", "hub" ]
+envs.docs.features = [ "autotune", "hub" ]
 envs.docs.scripts.build = "sphinx-build -M html docs docs/_build -W {args}"
 envs.docs.scripts.clean = "git clean -fdX -- {args:docs}"
 envs.docs.scripts.open = "python -m webbrowser -t docs/_build/html/index.html"
