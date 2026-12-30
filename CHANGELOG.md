@@ -49,6 +49,10 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   abundance, outlier detection), {class}`scvi.external.VELOVI`, {class}`scvi.external.VIVS`,
   {class}`scvi.external.ContrastiveVI` and `scvi.external.cytovi.scale` {pr}`4138`.
 
+- More robust interpretability in {class}`scvi.external.DRVI`: gene scores depend less on lowly
+  expressed genes, and vanished dimensions are easier to recognize. Scores are largely consistent
+  with before in usual use cases, but the numbering of some dimensions can change {pr}`4158`.
+
 #### Fixed
 
 - Fix {class}`scvi.model.MULTIVI` silently training without the expression loss when
@@ -76,7 +80,14 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   model in the `summary` metrics, with the remaining rows filled with `NaN`, when comparing several
   models {pr}`4181`.
 
+#### Deprecated
+
+- {meth}`scvi.external.DRVI.set_latent_dimension_stats`, in favour of
+  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats` {pr}`4158`.
+
 #### Removed
+
+- `scvi.external.DRVI.get_reconstruction_effect_of_each_split` {pr}`4158`.
 
 - Remove the spatial models `scvi.model.DestVI`, `scvi.external.GIMVI`, `scvi.external.RESOLVI`,
   `scvi.external.SCVIVA`, `scvi.external.DIAGVI`, `scvi.external.RNAStereoscope`,

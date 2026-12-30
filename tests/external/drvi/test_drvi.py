@@ -121,6 +121,15 @@ def test_drvi_registry_init():
     assert model_from_registry.module.n_batch == model.module.n_batch
     assert model_from_registry.module.n_latent == 8
 
+    # latent dimension and cell stats only need a dataloader
+    assert model_from_registry._get_n_cats_per_cov() == model._get_n_cats_per_cov()
+    model.is_trained = model_from_registry.is_trained = True
+    model_from_registry.module.load_state_dict(model.module.state_dict())
+    embed = AnnData(model.get_latent_representation())
+    dataloader = model._make_data_loader(adata=adata)
+    model_from_registry.set_latent_dimension_and_cell_stats(embed, dataloader=dataloader)
+    assert np.isfinite(embed.obs["drvi_decoder_log_total"]).all()
+
 
 @pytest.mark.parametrize("activation_fn", ["elu", "relu"])
 def test_drvi_activation_fn(activation_fn):
@@ -285,7 +294,11 @@ def test_drvi_size_factor_key():
     model = DRVI(adata, n_latent=8)
     assert model.module.use_size_factor_key
     model.train(max_epochs=2, batch_size=adata.n_obs)
-    assert model.get_latent_representation().shape == (adata.n_obs, 8)
+    embed = AnnData(model.get_latent_representation())
+    assert embed.shape == (adata.n_obs, 8)
+    model.set_latent_dimension_and_cell_stats(embed)
+    model.calculate_interpretability_scores(embed, methods="ALL", n_steps=4)
+    assert "OOD_combined_positive" in embed.varm
 
 
 def test_drvi_module_requires_size_factor_when_configured():
@@ -533,17 +546,97 @@ def test_drvi_interpretability(split_method, split_aggregation, batch_representa
     model.train(max_epochs=2, batch_size=adata.n_obs)
 
     embed = AnnData(model.get_latent_representation(), obs=adata.obs.copy())
-    model.set_latent_dimension_stats(embed, adata=adata)
+    model.set_latent_dimension_and_cell_stats(embed, adata=adata)
     for col in ["reconstruction_effect", "order", "min", "max", "vanished"]:
         assert col in embed.var
+    assert np.isfinite(embed.obs["drvi_decoder_log_total"]).all()
 
     model.calculate_interpretability_scores(embed, methods="ALL", n_steps=4, n_samples=3)
     assert "OOD_combined_positive" in embed.varm
     assert "IND_max_positive" in embed.varm
+    params = embed.uns["drvi"]["interpretability_scores"]
+    assert params.keys() == set(embed.varm.keys())
+    assert params["IND_max_positive"]["compare_to"] == "zero"
+    result = model.calculate_interpretability_scores(embed, methods=["IND_max"], inplace=False)
+    assert set(result) == {"IND_max_positive", "IND_max_negative"}
+    with pytest.raises(TypeError, match="add_to_count"):
+        model.calculate_interpretability_scores(embed, add_to_count=10.0)
 
     for key in ["OOD_combined", "IND_max"]:
         scores = model.get_interpretability_scores(embed, adata, key=key)
         assert scores.shape[0] == adata.n_vars
+
+
+def test_drvi_ood_pseudo_count_is_per_typical_cell():
+    """10 counts per 1e6 of a 10x smaller typical cell are 1 count per 1e6 of the original one."""
+    adata = mock_adata()
+    DRVI.setup_anndata(adata, batch_key="batch")
+    model = DRVI(adata, n_latent=4)
+    model.train(max_epochs=1, batch_size=adata.n_obs)
+    embed = AnnData(model.get_latent_representation(), obs=adata.obs.copy())
+    model.set_latent_dimension_and_cell_stats(embed, adata=adata)
+
+    smaller = embed.copy()
+    smaller.obs["drvi_decoder_log_total"] -= np.log(10.0)
+    scores_smaller = model.get_effect_of_splits_out_of_distribution(
+        smaller, n_steps=4, n_samples=2, seed=0, add_to_counts=10.0
+    )
+    scores = model.get_effect_of_splits_out_of_distribution(
+        embed, n_steps=4, n_samples=2, seed=0, add_to_counts=1.0
+    )
+    for key in scores:
+        np.testing.assert_allclose(scores_smaller[key], scores[key], rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("directional", [True, False])
+def test_drvi_ood_mean_aggregation(directional):
+    """With mean aggregation the OOD LFC is the factor's own range, independent of the rest."""
+    adata = mock_adata()
+    DRVI.setup_anndata(adata, batch_key="batch")
+    model = DRVI(adata, n_latent=4, split_aggregation="mean")
+    model.train(max_epochs=1, batch_size=adata.n_obs)
+    embed = AnnData(model.get_latent_representation(), obs=adata.obs.copy())
+    model.set_latent_dimension_and_cell_stats(embed, adata=adata)
+
+    scores, scores_more_counts = (
+        model.get_effect_of_splits_out_of_distribution(
+            embed, n_steps=4, n_samples=2, directional=directional, add_to_counts=add_to_counts
+        )
+        for add_to_counts in (1.0, 100.0)
+    )
+    assert (scores["max_possible"] >= 0).all()
+    np.testing.assert_allclose(scores["min_possible"], scores["max_possible"])
+    for key in scores:
+        np.testing.assert_allclose(scores[key], scores_more_counts[key])
+
+
+@pytest.mark.parametrize("cont_keys", [None, ["cont1"]])
+def test_drvi_ind_mean_aggregation(cont_keys):
+    """With mean aggregation the IND effects are the split outputs, minus those at z = 0."""
+    adata = mock_adata()
+    covariates = {"categorical_covariate_keys": ["cat1"], "continuous_covariate_keys": cont_keys}
+    DRVI.setup_anndata(adata, batch_key="batch", **covariates)
+    model = DRVI(adata, n_latent=4, split_aggregation="mean")
+    model.train(max_epochs=1, batch_size=adata.n_obs)
+
+    def decode(z):
+        [outputs] = model.iterate_on_decoded_latent_samples(
+            z,
+            batch_values=adata.obs["batch"].to_numpy(),
+            cat_values=adata.obs[["cat1"]].to_numpy(),
+            cont_values=adata.obs[cont_keys].to_numpy() if cont_keys else None,
+            batch_size=adata.n_obs,
+            map_cat_values=True,
+        )
+        return outputs["px_unaggregated_params"].cpu() / 4
+
+    z = model.get_latent_representation()
+    expected = {"removed": decode(z), "zero": decode(z) - decode(np.zeros_like(z))}
+    for compare_to in expected:
+        [(effect, _)] = model.iterate_on_effect_of_splits_within_distribution(
+            directional=False, compare_to=compare_to, batch_size=adata.n_obs
+        )
+        np.testing.assert_allclose(effect.cpu(), expected[compare_to], atol=1e-5)
 
 
 @pytest.mark.parametrize("split_aggregation", ["logsumexp", "mean"])
@@ -565,10 +658,6 @@ def test_drvi_interpretability_split_smaller_than_latent(split_aggregation):
     )
     model.train(max_epochs=2, batch_size=adata.n_obs)
 
-    # per-split reconstruction effect: one value per split
-    recon = model.get_reconstruction_effect_of_each_split(directional=False)
-    assert recon.shape == (n_split,)
-
     # per-split, per-gene effects: every aggregation is (n_split, n_genes)
     effects = model.get_effect_of_splits_within_distribution(directional=False)
     for agg, value in effects.items():
@@ -578,9 +667,9 @@ def test_drvi_interpretability_split_smaller_than_latent(split_aggregation):
     with pytest.raises(NotImplementedError):
         model.get_effect_of_splits_within_distribution(directional=True)
 
-    # set_latent_dimension_stats broadcasts each split's reconstruction effect to its latent dims
+    # set_latent_dimension_and_cell_stats broadcasts each split's reconstruction effect to its latent dims
     embed = AnnData(model.get_latent_representation(), obs=adata.obs.copy())
-    model.set_latent_dimension_stats(embed, adata=adata)
+    model.set_latent_dimension_and_cell_stats(embed, adata=adata)
     recon = embed.var["reconstruction_effect"].to_numpy()
     assert recon.shape == (n_latent,)
     # each split covers n_latent // n_split contiguous dims that share the split's effect
