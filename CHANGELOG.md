@@ -19,12 +19,6 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
 
 - Add `transform_batch` to {meth}`scvi.external.METHYLVI.get_normalized_methylation` {pr}`4138`.
 
-- Add {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats`, which annotates `embed.var`
-  with the latent dimension statistics and, in the same pass over the data, stores each cell's
-  total decoder output in `embed.obs["drvi_decoder_log_total"]` {pr}`4158`.
-
-- `embed.uns` now logs the interpretability parameters of {class}`scvi.external.DRVI` {pr}`4158`.
-
 #### Changed
 
 - Faster training with lower memory use, with the same training history up to float32 rounding:
@@ -55,18 +49,9 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   abundance, outlier detection), {class}`scvi.external.VELOVI`, {class}`scvi.external.VIVS`,
   {class}`scvi.external.ContrastiveVI` and `scvi.external.cytovi.scale` {pr}`4138`.
 
-- The out-of-distribution (`OOD`) interpretability scores of {class}`scvi.external.DRVI` change:
-  the `add_to_counts` pseudo-count is now relative to a typical (median) cell, and models with
-  `split_aggregation="mean"` use a log-fold change that matches mean aggregation. Run
-  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats` on `embed` before computing them
-  {pr}`4158`.
-
-- The interpretability scores and latent dimension stats of {class}`scvi.external.DRVI` now accept
-  `compare_to`, and some defaults are updated {pr}`4158`.
-
-- The in-distribution (`IND`) interpretability scores and `reconstruction_effect` of
-  {class}`scvi.external.DRVI` are now compared to `z = 0`, which can change some `DR` titles
-  {pr}`4158`.
+- More robust interpretability in {class}`scvi.external.DRVI`: gene scores depend less on lowly
+  expressed genes, and vanished dimensions are easier to recognize. Scores are largely consistent
+  with before in usual use cases, but the numbering of some dimensions can change {pr}`4158`.
 
 #### Fixed
 
@@ -97,9 +82,8 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
 
 #### Deprecated
 
-- {meth}`scvi.external.DRVI.set_latent_dimension_stats` is deprecated in favour of
-  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats`, to which it delegates
-  {pr}`4158`.
+- {meth}`scvi.external.DRVI.set_latent_dimension_stats`, in favour of
+  {meth}`scvi.external.DRVI.set_latent_dimension_and_cell_stats` {pr}`4158`.
 
 #### Removed
 
